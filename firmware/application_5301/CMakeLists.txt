@@ -59,6 +59,14 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DUSB_SOC_DCD_QTD_COUNT_EACH_ENDPOINT=2")
 find_package(hpm-sdk REQUIRED HINTS $ENV{HPM_SDK_BASE})
 project(akaLinkPro_App)
 
+option(SLPRO_EXPERIMENTAL_SWD50 "Enable the HPM5301 EVKLite 300 MHz core and 50/60 MHz SWD engines" OFF)
+if(SLPRO_EXPERIMENTAL_SWD50)
+    if(NOT BOARD STREQUAL "hpm5301evklite")
+        message(FATAL_ERROR "The 300 MHz SWD profile requires hpm5301evklite")
+    endif()
+    sdk_compile_definitions(-DSLPRO_EXPERIMENTAL_SWD50=1)
+endif()
+
 # compile opt
 sdk_compile_options(-O3)
 
@@ -82,6 +90,7 @@ if(BOARD STREQUAL "hpm5301evklite")
         -DJTAG_PIN_JTMS_SHIFT=7
         -DJTAG_PIN_JTDI_SHIFT=5
         -DJTAG_PIN_JTDO_SHIFT=4
+        -DSCOPE_TX_BUFS_BOARD_DEFAULT=32
     )
 endif()
 
@@ -176,6 +185,9 @@ sdk_app_src(src/dap/SW_DP/SW_DP_GPIO_ASM_30M.S)
 sdk_app_src(src/dap/SW_DP/SW_DP_GPIO_ASM_36M.S)
 sdk_app_src(src/dap/SW_DP/SW_DP_GPIO_ASM_45M.S)
 sdk_app_src(src/dap/SW_DP/SW_DP_GPIO_ASM_60M.S)
+if(SLPRO_EXPERIMENTAL_SWD50)
+    sdk_app_src(src/dap/SW_DP/SW_DP_GPIO_ASM_EVKLITE_300M.S)
+endif()
 sdk_app_src(src/dap/SW_DP/SW_DP_GPIO_ASM_SLOW.S)
 sdk_app_src(src/dap/JTAG_DP/JTAG_DP.c)
 sdk_app_src(src/dap/JTAG_DP/JTAG_DP_GPIO_Slow.c)

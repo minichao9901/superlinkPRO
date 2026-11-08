@@ -96,8 +96,17 @@ static const char DAP_FW_Ver[] = DAP_FW_VER;
 
 // Common clock delay calculation routine
 //   clock:    requested SWJ frequency in Hertz
-static void Set_Clock_Delay(uint32_t clock)
+static uint8_t Set_Clock_Delay(uint32_t clock)
 {
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+	if (DAP_Data.debug_port == DAP_PORT_SWD && clock >= 50000000U)
+	{
+		if (!swd_load_evklite_high_speed(clock)) { return 0U; }
+		DAP_Data.clock_delay = 1U;
+		return 1U;
+	}
+	swd_restore_high_speed_pads();
+#endif
 	// 60M ASM Opt
 	if (clock >= 60000000)
 	{
@@ -146,6 +155,7 @@ static void Set_Clock_Delay(uint32_t clock)
 	/* SWD bring-up visits several clocks while SPI DMA is still receiving.
 	 * Synchronous console writes here stall its main-loop drain. The selected
 	 * blob and delay are available through the scope benchmark reply. */
+	return 1U;
 }
 
 // Get DAP Information
@@ -342,6 +352,9 @@ static uint32_t DAP_Disconnect(uint8_t *response)
 {
 
 	DAP_Data.debug_port = DAP_PORT_DISABLED;
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+	swd_restore_high_speed_pads();
+#endif
 	PORT_OFF();
 
 	*response = DAP_OK;
@@ -521,9 +534,7 @@ static uint32_t DAP_SWJ_Clock(const uint8_t *request, uint8_t *response)
 		}
 	}
 
-	Set_Clock_Delay(clock);
-
-	*response = DAP_OK;
+	*response = Set_Clock_Delay(clock) ? DAP_OK : DAP_ERROR;
 #else
 	*response = DAP_ERROR;
 #endif
@@ -2000,6 +2011,13 @@ ATTR_RAMFUNC static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8
 	}
 
 	request_value = *request++;
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+	/* The fixed 60 MHz engine uses the same header for each word. Keep the
+	 * timestamp path in SWD_Read/Write, which updates DAP_Data.timestamp. */
+	const uint8_t use_fast60 = swd_blob_nominal_clock_hz() == 60000000U &&
+							   (request_value & DAP_TRANSFER_TIMESTAMP) == 0U;
+	uint32_t encoded = swd_request_header(request_value);
+#endif
 	if ((request_value & DAP_TRANSFER_RnW) != 0U)
 	{
 		// Read register block
@@ -2023,11 +2041,19 @@ ATTR_RAMFUNC static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8
 			{
 				// Last AP read
 				request_value = DP_RDBUFF | DAP_TRANSFER_RnW;
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+				encoded = swd_request_header(request_value);
+#endif
 			}
 			retry = DAP_Data.transfer.retry_count;
 			do
 			{
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+				response_value = use_fast60 ? swd_fast60_read(encoded, &data, 0U) :
+											  SWD_Read(request_value, &data);
+#else
 				response_value = SWD_Read(request_value, &data);
+#endif
 			} while (UNLIKELY((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_Data.transfer_abort));
 			if (UNLIKELY(response_value != DAP_TRANSFER_OK))
 			{
@@ -2056,7 +2082,12 @@ ATTR_RAMFUNC static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8
 			retry = DAP_Data.transfer.retry_count;
 			do
 			{
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+				response_value = use_fast60 ? swd_fast60_write(encoded, &data, 0U) :
+											  SWD_Write(request_value, &data);
+#else
 				response_value = SWD_Write(request_value, &data);
+#endif
 			} while (UNLIKELY((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_Data.transfer_abort));
 			if (UNLIKELY(response_value != DAP_TRANSFER_OK))
 			{
@@ -2689,7 +2720,7 @@ void DAP_Setup(void)
 #endif
 
 	// Sets DAP_Data.fast_clock and DAP_Data.clock_delay.
-	Set_Clock_Delay(DAP_DEFAULT_SWJ_CLOCK);
+	(void)Set_Clock_Delay(DAP_DEFAULT_SWJ_CLOCK);
 	SWD_DynamicLoad_Slow();
 
 	DAP_SETUP(); // Device specific setup

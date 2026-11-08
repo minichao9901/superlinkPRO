@@ -39,8 +39,13 @@ void init_board_clock(void)
 
 void init_board_clock_source(void)
 {
-    /* Generate pll0 code */
+    /* The opt-in SWD engines use six or five cycles at 300 MHz. Select
+     * PLL0 CLK0 at boot. The CLK1 mux did not sustain the requested clock. */
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+    pllctlv2_init_pll_with_freq(HPM_PLLCTLV2, PLLCTLV2_PLL_PLL0, 600000000);
+#else
     pllctlv2_init_pll_with_freq(HPM_PLLCTLV2, PLLCTLV2_PLL_PLL0, 720000000);
+#endif
 
     /* Generate clk0_pll0 code */
     pllctlv2_set_postdiv(HPM_PLLCTLV2, PLLCTLV2_PLL_PLL0, pllctlv2_clk0, pllctlv2_div_1p0);

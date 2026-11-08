@@ -29,6 +29,10 @@
 #include "DAP.h"
 #include "SW_DP.h"
 #include "hpm_common.h"
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+#include "hpm_clock_drv.h"
+#include "hpm_mchtmr_drv.h"
+#endif
 
 /* SWD bit-bang engines ship as position-independent machine-code blobs.
  * The blobs embed the GPIO bit numbers of the SWCLK/SWDIO pins, so each board
@@ -1403,22 +1407,106 @@ typedef uint8_t (*swd_read_ptr)(uint32_t request, uint32_t *data, uint32_t delay
 swd_sequence_ptr seq_func = NULL;
 swd_write_ptr write_func = NULL;
 swd_read_ptr read_func = NULL;
+static uint32_t swd_nominal_hz;
 
 /* 诊断用（见 SW_DP.h）：把"实际装载了哪个 blob"变成可以远程读到的数 —— 
  * 光看请求频率分辨不出"命令被忽略"和"命令生效但没差别"。 */
 uint32_t swd_blob_read_offset(void)
 {
-    if ((read_func == NULL) || ((uint32_t)(uintptr_t)read_func < (uint32_t)(uintptr_t)swd_ops))
-    {
-        return 0xFFFFFFFFU;
-    }
-    return (uint32_t)((uint32_t)(uintptr_t)read_func - (uint32_t)(uintptr_t)swd_ops);
+    const uintptr_t offset = (uintptr_t)read_func - (uintptr_t)swd_ops;
+    return offset < sizeof(swd_ops) ? (uint32_t)offset : UINT32_MAX;
 }
 
 uint32_t swd_blob_clock_delay(void)
 {
     return DAP_Data.clock_delay;
 }
+
+uint32_t swd_blob_nominal_clock_hz(void)
+{
+    return swd_nominal_hz;
+}
+
+/* The prebuilt fixed-rate engines were timed at a 360 MHz core clock. */
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+#define SWD_LEGACY_RATE(hz) ((hz) * 5U / 6U)
+#else
+#define SWD_LEGACY_RATE(hz) (hz)
+#endif
+
+#ifdef SLPRO_EXPERIMENTAL_SWD50
+static uint8_t swd_pads_changed;
+static uint32_t swd_data_pad_hys;
+static uint32_t swd_clock_pad_slew;
+extern uint8_t swd_fast50_read(uint32_t header, uint32_t *data, uint32_t delay);
+extern void swd_fast60_seq(uint32_t count, const uint8_t *data, uint32_t delay);
+
+static uint8_t swd_core_clock_is_300mhz(void)
+{
+    /* A clock mux can report the configured rate while running on a fallback.
+     * Check mcycle against EVKLite's independent 24 MHz MCHTMR. */
+    const uint32_t start_ticks = (uint32_t)mchtmr_get_count(HPM_MCHTMR);
+    const uint32_t start_cycles = (uint32_t)hpm_csr_get_core_cycle();
+    uint32_t ticks, cycles;
+    do
+    {
+        ticks = (uint32_t)mchtmr_get_count(HPM_MCHTMR) - start_ticks;
+        cycles = (uint32_t)hpm_csr_get_core_cycle() - start_cycles;
+    } while (ticks < 2400U && cycles < 32000U);
+
+    return ticks >= 2400U && cycles * 24ULL >= ticks * 294ULL &&
+           cycles * 24ULL <= ticks * 306ULL;
+}
+
+void swd_restore_high_speed_pads(void)
+{
+    if (swd_pads_changed)
+    {
+        const uint32_t data_pad = HPM_IOC->PAD[BOARD_PIN_JTMS].PAD_CTL;
+        const uint32_t clock_pad = HPM_IOC->PAD[BOARD_PIN_JTCK].PAD_CTL;
+        HPM_IOC->PAD[BOARD_PIN_JTMS].PAD_CTL = (data_pad & ~IOC_PAD_PAD_CTL_HYS_MASK) | swd_data_pad_hys;
+        HPM_IOC->PAD[BOARD_PIN_JTCK].PAD_CTL = (clock_pad & ~IOC_PAD_PAD_CTL_SPD_MASK) | swd_clock_pad_slew;
+        swd_pads_changed = 0U;
+    }
+}
+
+uint8_t swd_load_evklite_high_speed(uint32_t clock)
+{
+    if (clock_get_frequency(clock_cpu0) != 300000000U ||
+        clock_get_frequency(clock_ahb) != 100000000U || !swd_core_clock_is_300mhz())
+    {
+        return 0U;
+    }
+
+    if (clock >= 60000000U)
+    {
+        swd_restore_high_speed_pads();
+        seq_func = swd_fast60_seq;
+        write_func = swd_fast60_write;
+        read_func = swd_fast60_read;
+        swd_nominal_hz = 60000000U;
+        return 1U;
+    }
+
+    /* The legacy six-cycle sequence and write run at 50 MHz here. The read
+     * uses a later FGPIO sample. A slower SWCLK edge and SWDIO hysteresis
+     * improve the response margin on this profile. */
+    SWD_DynamicLoad_60M();
+    read_func = swd_fast50_read;
+    if (!swd_pads_changed)
+    {
+        const uint32_t data_pad = HPM_IOC->PAD[BOARD_PIN_JTMS].PAD_CTL;
+        const uint32_t clock_pad = HPM_IOC->PAD[BOARD_PIN_JTCK].PAD_CTL;
+        swd_data_pad_hys = data_pad & IOC_PAD_PAD_CTL_HYS_MASK;
+        swd_clock_pad_slew = clock_pad & IOC_PAD_PAD_CTL_SPD_MASK;
+        HPM_IOC->PAD[BOARD_PIN_JTMS].PAD_CTL = data_pad | IOC_PAD_PAD_CTL_HYS_MASK;
+        HPM_IOC->PAD[BOARD_PIN_JTCK].PAD_CTL = (clock_pad & ~IOC_PAD_PAD_CTL_SPD_MASK) | IOC_PAD_PAD_CTL_SPD_SET(1U);
+        swd_pads_changed = 1U;
+    }
+    swd_nominal_hz = 50000000U;
+    return 1U;
+}
+#endif
 
 void SWD_DynamicLoad_Slow(void)
 {
@@ -1428,6 +1516,7 @@ void SWD_DynamicLoad_Slow(void)
     seq_func = (swd_sequence_ptr)((uint32_t)swd_ops + SWJ_SEQUENCE_OFFSET_SLOW);
     write_func = (swd_write_ptr)((uint32_t)swd_ops + SWD_WRITE_OFFSET_SLOW);
     read_func = (swd_read_ptr)((uint32_t)swd_ops + SWD_READ_OFFSET_SLOW);
+    swd_nominal_hz = 0U;
 }
 
 void SWD_DynamicLoad_60M(void)
@@ -1438,6 +1527,7 @@ void SWD_DynamicLoad_60M(void)
     seq_func = (swd_sequence_ptr)((uint32_t)swd_ops + SWJ_SEQUENCE_OFFSET_60M);
     write_func = (swd_write_ptr)((uint32_t)swd_ops + SWD_WRITE_OFFSET_60M);
     read_func = (swd_read_ptr)((uint32_t)swd_ops + SWD_READ_OFFSET_60M);
+    swd_nominal_hz = SWD_LEGACY_RATE(60000000U);
 }
 
 void SWD_DynamicLoad_45M(void)
@@ -1448,6 +1538,7 @@ void SWD_DynamicLoad_45M(void)
     seq_func = (swd_sequence_ptr)((uint32_t)swd_ops + SWJ_SEQUENCE_OFFSET_45M);
     write_func = (swd_write_ptr)((uint32_t)swd_ops + SWD_WRITE_OFFSET_45M);
     read_func = (swd_read_ptr)((uint32_t)swd_ops + SWD_READ_OFFSET_45M);
+    swd_nominal_hz = SWD_LEGACY_RATE(45000000U);
 }
 
 void SWD_DynamicLoad_36M(void)
@@ -1458,6 +1549,7 @@ void SWD_DynamicLoad_36M(void)
     seq_func = (swd_sequence_ptr)((uint32_t)swd_ops + SWJ_SEQUENCE_OFFSET_36M);
     write_func = (swd_write_ptr)((uint32_t)swd_ops + SWD_WRITE_OFFSET_36M);
     read_func = (swd_read_ptr)((uint32_t)swd_ops + SWD_READ_OFFSET_36M);
+    swd_nominal_hz = SWD_LEGACY_RATE(36000000U);
 }
 
 void SWD_DynamicLoad_30M(void)
@@ -1468,6 +1560,7 @@ void SWD_DynamicLoad_30M(void)
     seq_func = (swd_sequence_ptr)((uint32_t)swd_ops + SWJ_SEQUENCE_OFFSET_30M);
     write_func = (swd_write_ptr)((uint32_t)swd_ops + SWD_WRITE_OFFSET_30M);
     read_func = (swd_read_ptr)((uint32_t)swd_ops + SWD_READ_OFFSET_30M);
+    swd_nominal_hz = SWD_LEGACY_RATE(30000000U);
 }
 
 void SWD_DynamicLoad_20M(void)
@@ -1478,6 +1571,7 @@ void SWD_DynamicLoad_20M(void)
     seq_func = (swd_sequence_ptr)((uint32_t)swd_ops + SWJ_SEQUENCE_OFFSET_20M);
     write_func = (swd_write_ptr)((uint32_t)swd_ops + SWD_WRITE_OFFSET_20M);
     read_func = (swd_read_ptr)((uint32_t)swd_ops + SWD_READ_OFFSET_20M);
+    swd_nominal_hz = SWD_LEGACY_RATE(20000000U);
 }
 
 #if ((DAP_SWD != 0) || (DAP_JTAG != 0))
@@ -1516,9 +1610,7 @@ ATTR_RAMFUNC void SWD_Sequence(uint32_t info, const uint8_t *swdo, uint8_t *swdi
  */
 ATTR_RAMFUNC uint8_t SWD_Write(uint32_t request, uint32_t *data)
 {
-    uint8_t header = 0x81 | ((request & 0x0F) << 1) | (((request ^ (request >> 1) ^ (request >> 2) ^ (request >> 3)) & 1) << 5);
-
-    uint8_t ack = write_func(header, data, DAP_Data.clock_delay);
+    uint8_t ack = write_func(swd_request_header(request), data, DAP_Data.clock_delay);
     if (request & DAP_TRANSFER_TIMESTAMP)
     {
         DAP_Data.timestamp = TIMESTAMP_GET();
@@ -1534,8 +1626,6 @@ ATTR_RAMFUNC uint8_t SWD_Write(uint32_t request, uint32_t *data)
  */
 ATTR_RAMFUNC uint8_t SWD_Read(uint32_t request, uint32_t *data)
 {
-    uint8_t header = 0x81 | ((request & 0x0F) << 1) | (((request ^ (request >> 1) ^ (request >> 2) ^ (request >> 3)) & 1) << 5);
-
     /* data == NULL 表示"读了就扔"（dummy read），主机路径会这么调：
      *   - DAP.c 的 posted AP read（每条 AP 读都要先投递一次）与最后的写确认 RDBUFF 读；
      *   - rtt_bridge 的 raw 通道经 DAP_ExecuteCommand 也走同一条路。
@@ -1551,7 +1641,7 @@ ATTR_RAMFUNC uint8_t SWD_Read(uint32_t request, uint32_t *data)
         data = &dummy;
     }
 
-    uint8_t ack = read_func(header, data, DAP_Data.clock_delay);
+    uint8_t ack = read_func(swd_request_header(request), data, DAP_Data.clock_delay);
     if (request & DAP_TRANSFER_TIMESTAMP)
     {
         DAP_Data.timestamp = TIMESTAMP_GET();
