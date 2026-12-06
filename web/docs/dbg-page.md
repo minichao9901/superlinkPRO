@@ -37,6 +37,8 @@ STM32F103xE 使用经型号校验的 64 KiB SRAM，nRF52832 使用 FICR 报告�
 
 导入 Cortex-M0+ / SWD 原版 CFG 后，连接时核对核心类型。Zynq 的 Nano bitstream 使用 `0x20000000` 起的 64 KiB SRAM，选择配套 ELF 会建议 `0x20000000`、`65536`。核对后声明 RAM，再点「下载并停在 main」。工作台复位并停核，核对 VTOR 可重定位，按上述 ARM ELF 规则下载并停在 `main`。点击「继续」运行。 [Zynq 实板验证](../../docs/validation/zynq-cm0p-ram-debug-20261117.md)
 
+此 Zynq 软核的「复位并停」和「复位并跑」走板卡的系统复位，复位向量回到 Boot ROM。要重启 SRAM 里的 Nano，保留已选 ELF，再次点「下载并停在 main」，然后点「继续」。如果需要 RTT，等程序继续运行并初始化控制块后再点「定位并开始」。
+
 F103 的 FPB 无法在 SRAM 地址匹配。启动、运行到光标和基于临时断点的源码步进会在已下载的可执行段中暂时写入 `BKPT`，停下后恢复并回读原指令。手动添加的持久断点沿用现有 FPB 能力。 [F103ZE 真机验收与示例](../../docs/validation/ram-debug-f103ze-20261107/README.md)
 
 ## RAM 模式填充
